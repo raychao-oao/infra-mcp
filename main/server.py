@@ -356,16 +356,194 @@ class JSONRPCError(BaseModel):
     error: dict[str, Any]  # {code: int, message: str, data?: unknown}
 
 
-# MCP endpoint - JSON-RPC 2.0 protocol
-@app.post("/mcp")
-async def mcp_endpoint(request: JSONRPCRequest):
-    """
-    MCP JSON-RPC 2.0 endpoint.
+# --- MCP 2026-07-28 (stateless) support -------------------------------
+#
+# The protocol dropped the initialize/session model: every request now
+# carries its own protocol version and capabilities in params._meta, and
+# HTTP requests mirror a subset of that into headers so intermediaries can
+# route/inspect without parsing the body. See:
+# https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning
+#
+# This server is dual-era: a request whose params._meta carries
+# "io.modelcontextprotocol/protocolVersion" is served under the rules
+# below; a request that instead opens with method == "initialize" is
+# served by the untouched legacy dispatch further down (_dispatch_legacy).
+# Both share the same tool implementations — only the envelope differs.
 
-    Implements three core methods:
-    - initialize: Establish connection and capabilities
+MODERN_PROTOCOL_VERSION = "2026-07-28"
+SUPPORTED_MODERN_VERSIONS = [MODERN_PROTOCOL_VERSION]
+
+META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+
+# CacheableResult is required on list/read results (tools/list here; the
+# server exposes no resources/prompts). ttlMs is a freshness hint, not a
+# correctness guarantee — the tool catalog changes only on deploy.
+TOOLS_LIST_TTL_MS = 5 * 60 * 1000
+
+_MCP_HEADER_B64_RE = re.compile(r"^=\?base64\?(.*)\?=$")
+
+
+def _decode_mcp_header_value(value: Optional[str]) -> Optional[str]:
+    """Decode the '=?base64?...?=' sentinel format used for non-ASCII header values."""
+    if value is None:
+        return None
+    match = _MCP_HEADER_B64_RE.match(value)
+    if not match:
+        return value
+    import base64
+    return base64.b64decode(match.group(1)).decode("utf-8")
+
+
+def _origin_allowed(origin: str) -> bool:
+    """Reuse the CORS allowlist as the source of truth for valid Origins."""
+    return re.fullmatch(_cors_origin_regex, origin) is not None
+
+
+def _meta_of(params: Optional[dict]) -> dict:
+    return ((params or {}).get("_meta")) or {}
+
+
+def _is_modern_request(meta: dict) -> bool:
+    return META_PROTOCOL_VERSION in meta
+
+
+def _jsonrpc_error(request_id, code: int, message: str, http_status: int = 400, data: Optional[dict] = None) -> JSONResponse:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return JSONResponse(
+        status_code=http_status,
+        content={"jsonrpc": "2.0", "id": request_id, "error": error},
+    )
+
+
+def _validate_modern_request(http_request: Request, request: "JSONRPCRequest", meta: dict) -> Optional[JSONResponse]:
+    """Enforce the 2026-07-28 per-request envelope. Returns an error response, or None if valid."""
+    if META_CLIENT_CAPABILITIES not in meta:
+        return _jsonrpc_error(
+            request.id, -32602,
+            f"Missing required _meta field: {META_CLIENT_CAPABILITIES}",
+            http_status=400,
+        )
+
+    body_version = meta[META_PROTOCOL_VERSION]
+    header_version = http_request.headers.get("mcp-protocol-version")
+    if header_version != body_version:
+        return _jsonrpc_error(
+            request.id, -32020,
+            "MCP-Protocol-Version header does not match _meta protocolVersion",
+            http_status=400,
+        )
+
+    if body_version not in SUPPORTED_MODERN_VERSIONS:
+        return _jsonrpc_error(
+            request.id, -32022, f"Unsupported protocol version: {body_version}",
+            http_status=400, data={"supportedVersions": SUPPORTED_MODERN_VERSIONS},
+        )
+
+    header_method = http_request.headers.get("mcp-method")
+    if header_method != request.method:
+        return _jsonrpc_error(
+            request.id, -32020,
+            "Mcp-Method header does not match request method",
+            http_status=400,
+        )
+
+    if request.method in ("tools/call", "resources/read", "prompts/get"):
+        params = request.params or {}
+        expected_name = params.get("name") or params.get("uri")
+        header_name = _decode_mcp_header_value(http_request.headers.get("mcp-name"))
+        if header_name != expected_name:
+            return _jsonrpc_error(
+                request.id, -32020,
+                "Mcp-Name header does not match request params",
+                http_status=400,
+            )
+
+    return None
+
+
+def _discover_response(request_id) -> "JSONRPCResponse":
+    return JSONRPCResponse(
+        id=request_id,
+        result={
+            "resultType": "complete",
+            "supportedVersions": SUPPORTED_MODERN_VERSIONS,
+            "capabilities": {"tools": {}},
+            "_meta": {META_SERVER_INFO: {"name": SERVER_NAME, "version": SERVER_VERSION}},
+            "instructions": (
+                "Infrastructure MCP server for VPS/tunnel/deployment resource "
+                "management. Legacy clients (2025-11-25 and earlier) may still "
+                "connect via the initialize handshake on this same endpoint."
+            ),
+        },
+    )
+
+
+def _modernize_response(response, method: str):
+    """Add fields the 2026-07-28 result envelope requires, and correct the
+    HTTP status for the one legacy behavior that changed: unknown methods
+    now return 404 instead of 200."""
+    if isinstance(response, JSONResponse):
+        content = json.loads(bytes(response.body).decode())
+        if content.get("error", {}).get("code") == -32601:
+            return JSONResponse(status_code=404, content=content)
+        return response
+
+    if isinstance(response, JSONRPCResponse):
+        result = dict(response.result)
+        result.setdefault("resultType", "complete")
+        if method == "tools/list":
+            result.setdefault("ttlMs", TOOLS_LIST_TTL_MS)
+            result.setdefault("cacheScope", "private")
+        return JSONRPCResponse(id=response.id, result=result)
+
+    return response
+
+
+@app.post("/mcp")
+async def mcp_endpoint(request: JSONRPCRequest, http_request: Request):
+    """
+    MCP endpoint. Dual-era: serves both the 2026-07-28 stateless protocol
+    (detected via params._meta) and the legacy 2025-11-25 initialize
+    handshake, on the same URL, per the spec's dual-era model.
+    """
+    origin = http_request.headers.get("origin")
+    if origin and not _origin_allowed(origin):
+        return JSONResponse(
+            status_code=403,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Forbidden: invalid Origin"}},
+        )
+
+    meta = _meta_of(request.params)
+    is_modern = _is_modern_request(meta)
+
+    if is_modern:
+        validation_error = _validate_modern_request(http_request, request, meta)
+        if validation_error:
+            return validation_error
+        if request.method == "server/discover":
+            return _discover_response(request.id)
+
+    response = await _dispatch_legacy(request)
+
+    if is_modern:
+        response = _modernize_response(response, request.method)
+
+    return response
+
+
+async def _dispatch_legacy(request: JSONRPCRequest):
+    """
+    Original JSON-RPC dispatch, unchanged. Serves:
+    - initialize: Establish connection and capabilities (legacy handshake)
     - tools/list: List available tools
     - tools/call: Execute a tool
+
+    Shared by both protocol eras — mcp_endpoint() wraps this with
+    2026-07-28 envelope validation/fields when the incoming request is modern.
     """
     try:
         method = request.method
