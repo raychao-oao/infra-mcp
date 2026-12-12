@@ -1,8 +1,11 @@
 """Which tool errors reach the /mcp caller, and which stay in the server log."""
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
 from main import server
+from main.tools.cloudflare import dns
 from main.tools.cloudflare.base import CloudflareAPIError
 
 
@@ -45,3 +48,30 @@ def test_other_errors_stay_generic(client, monkeypatch):
     response = _call_list_policies(client, monkeypatch, RuntimeError("/srv/secret/path"))
 
     assert response["error"] == {"code": -32603, "message": "Internal server error"}
+
+
+DETAIL = "open /home/someone/.cloudflared/cert.pem: host 10.0.0.1 refused"
+
+
+class FailedProcess:
+    returncode = 1
+
+    async def communicate(self):
+        return b"", DETAIL.encode()
+
+
+@pytest.mark.parametrize("spawn_fails", [False, True])
+def test_cloudflared_output_stays_in_the_server_log(monkeypatch, caplog, spawn_fails):
+    async def fake_exec(*args, **kwargs):
+        if spawn_fails:
+            raise OSError(DETAIL)
+        return FailedProcess()
+
+    monkeypatch.setattr(dns.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(dns, "VPS_SERVERS", ["prod"], raising=False)
+
+    with pytest.raises(CloudflareAPIError) as excinfo:
+        asyncio.run(dns._create_dns_via_cloudflared("prod-main", "app.example.com", "prod"))
+
+    assert str(excinfo.value) == "cloudflared DNS route failed on prod; see the server log"
+    assert DETAIL in caplog.text
