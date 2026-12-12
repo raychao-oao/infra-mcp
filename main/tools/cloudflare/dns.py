@@ -8,6 +8,7 @@ since the API token may not have DNS edit permissions.
 """
 
 import asyncio
+import logging
 from typing import Any, Optional
 from main.tools.cloudflare.base import get_client, CloudflareAPIError
 from main.config import INFRA_SERVERS, INFRA_DEFAULT_SERVER
@@ -19,6 +20,8 @@ VALID_RECORD_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "CAA"]
 
 # VPS servers that have cloudflared installed
 VPS_SERVERS = INFRA_SERVERS
+
+logger = logging.getLogger(__name__)
 
 
 def validate_create_dns_record_input(arguments: dict) -> dict:
@@ -64,10 +67,10 @@ def validate_delete_dns_record_input(arguments: dict) -> dict:
     """Validate input for delete_dns_record."""
     errors = []
 
-    # Required: either record_id, or domain + record_type
+    # Required: domain (it names the zone), plus record_id or record_type
+    if not arguments.get("domain") and not arguments.get("zone_id"):
+        errors.append("domain is required, also when record_id is provided")
     if not arguments.get("record_id"):
-        if not arguments.get("domain"):
-            errors.append("domain is required when record_id is not provided")
         if not arguments.get("record_type"):
             errors.append("record_type is required when record_id is not provided")
 
@@ -113,6 +116,10 @@ async def _create_dns_via_cloudflared(
     except ValueError as e:
         raise CloudflareAPIError(str(e))
 
+    # Command output and exception text can carry host addresses and file paths.
+    # CloudflareAPIError messages reach the MCP caller, so keep those in the log.
+    failure = f"cloudflared DNS route failed on {server}; see the server log"
+
     # Use execv-style (no shell) so arguments are never interpreted by a shell
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -122,26 +129,28 @@ async def _create_dns_via_cloudflared(
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await proc.communicate()
-
-        if proc.returncode != 0:
-            error_msg = stderr.decode().strip() or stdout.decode().strip()
-            raise CloudflareAPIError(f"cloudflared error: {error_msg}")
-
-        return {
-            "success": True,
-            "message": f"DNS CNAME created via cloudflared: {domain} -> {tunnel_name}",
-            "record": {
-                "type": "CNAME",
-                "name": domain,
-                "tunnel_name": tunnel_name,
-                "server": server,
-            },
-            "method": "cloudflared_cli",
-        }
     except Exception as e:
-        if "cloudflared error" in str(e):
-            raise
-        raise CloudflareAPIError(f"SSH error: {str(e)}")
+        logger.error("Could not run cloudflared on %s: %s", server, e, exc_info=True)
+        raise CloudflareAPIError(failure)
+
+    if proc.returncode != 0:
+        logger.error(
+            "cloudflared failed on %s: %s",
+            server, stderr.decode().strip() or stdout.decode().strip(),
+        )
+        raise CloudflareAPIError(failure)
+
+    return {
+        "success": True,
+        "message": f"DNS CNAME created via cloudflared: {domain} -> {tunnel_name}",
+        "record": {
+            "type": "CNAME",
+            "name": domain,
+            "tunnel_name": tunnel_name,
+            "server": server,
+        },
+        "method": "cloudflared_cli",
+    }
 
 
 async def create_dns_record(

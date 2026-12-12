@@ -49,6 +49,30 @@ def validate_list_access_policies_input(arguments: dict) -> dict:
     return {"valid": True}
 
 
+async def _find_zone_for_app(client, app_id: str) -> str:
+    """Return the id of the zone that owns this Access application.
+
+    A zone that cannot be read is reported as such: the application may live
+    there, so "not found" would be a claim we cannot back up.
+    """
+    unchecked = []
+    for zone in await client.list_zones():
+        try:
+            data = await client.get(f"/zones/{zone['id']}/access/apps")
+        except CloudflareAPIError as e:
+            unchecked.append(f"{zone.get('name', zone['id'])} ({e})")
+            continue
+        if any(app.get("id") == app_id for app in data.get("result", [])):
+            return zone["id"]
+
+    if unchecked:
+        raise CloudflareAPIError(
+            f"Could not verify whether Access application {app_id} exists; "
+            f"zones that could not be checked: {', '.join(unchecked)}"
+        )
+    raise CloudflareAPIError(f"No Access application found with id: {app_id}")
+
+
 async def create_access_application(
     name: str,
     domain: str,
@@ -157,8 +181,10 @@ async def delete_access_application(
     if not zone_id:
         if domain:
             zone_id = await client.get_zone_id(domain)
+        elif app_id:
+            zone_id = await _find_zone_for_app(client, app_id)
         else:
-            raise CloudflareAPIError("Either zone_id or domain is required")
+            raise CloudflareAPIError("Either app_id or domain is required")
 
     # Find app by domain if app_id not provided
     if not app_id:
@@ -293,8 +319,10 @@ async def list_access_policies(
     if not zone_id:
         if domain:
             zone_id = await client.get_zone_id(domain)
+        elif app_id:
+            zone_id = await _find_zone_for_app(client, app_id)
         else:
-            raise CloudflareAPIError("Either zone_id or domain is required")
+            raise CloudflareAPIError("Either app_id or domain is required")
 
     # If app_id provided, get policies for that app
     if app_id:

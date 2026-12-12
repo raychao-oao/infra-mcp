@@ -103,7 +103,8 @@ class CloudflareClient:
         Tries 2-level root first (example.com), then 3-level (example.co.uk)
         to handle ccTLD public suffixes like .co.uk, .com.tw, .com.au.
         """
-        parts = domain.split(".")
+        # Access application domains may carry a path (app.example.com/output).
+        parts = domain.split("/")[0].split(".")
         candidates = []
         if len(parts) >= 2:
             candidates.append(".".join(parts[-2:]))

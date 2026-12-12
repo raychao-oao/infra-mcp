@@ -120,6 +120,7 @@ from main.tools.check_service_health import (
 )
 
 # Import Cloudflare tools
+from main.tools.cloudflare.base import CloudflareAPIError
 from main.tools.cloudflare.dns import (
     create_dns_record,
     update_dns_record,
@@ -1384,7 +1385,7 @@ async def _dispatch_legacy(request: JSONRPCRequest):
                 },
                 {
                     "name": "delete_dns_record",
-                    "description": "Delete a DNS record from Cloudflare",
+                    "description": "Delete a DNS record from Cloudflare. domain is always required; identify the record with record_id or record_type",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1394,7 +1395,7 @@ async def _dispatch_legacy(request: JSONRPCRequest):
                             },
                             "domain": {
                                 "type": "string",
-                                "description": "Domain name (used to find record)"
+                                "description": "Domain name (required, also with record_id)"
                             },
                             "record_type": {
                                 "type": "string",
@@ -2304,6 +2305,18 @@ async def _dispatch_legacy(request: JSONRPCRequest):
                 "jsonrpc": "2.0",
                 "id": request.id if hasattr(request, 'id') else None,
                 "error": {"code": -32602, "message": str(e)}
+            }
+        )
+    except CloudflareAPIError as e:
+        # The caller sees str(e): raise CloudflareAPIError only with messages from
+        # this project or Cloudflare's errors[].message, never command output.
+        logger.error("Cloudflare API error in mcp_endpoint: %s", e, exc_info=True)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "jsonrpc": "2.0",
+                "id": request.id if hasattr(request, 'id') else None,
+                "error": {"code": -32603, "message": str(e)}
             }
         )
     except Exception as e:
