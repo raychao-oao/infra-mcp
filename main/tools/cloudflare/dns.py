@@ -64,10 +64,10 @@ def validate_delete_dns_record_input(arguments: dict) -> dict:
     """Validate input for delete_dns_record."""
     errors = []
 
-    # Required: either record_id, or domain + record_type
+    # Required: domain (it names the zone), plus record_id or record_type
+    if not arguments.get("domain") and not arguments.get("zone_id"):
+        errors.append("domain is required, also when record_id is provided")
     if not arguments.get("record_id"):
-        if not arguments.get("domain"):
-            errors.append("domain is required when record_id is not provided")
         if not arguments.get("record_type"):
             errors.append("record_type is required when record_id is not provided")
 

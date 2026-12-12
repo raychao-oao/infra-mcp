@@ -1384,7 +1384,7 @@ async def _dispatch_legacy(request: JSONRPCRequest):
                 },
                 {
                     "name": "delete_dns_record",
-                    "description": "Delete a DNS record from Cloudflare",
+                    "description": "Delete a DNS record from Cloudflare. domain is always required; identify the record with record_id or record_type",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1394,7 +1394,7 @@ async def _dispatch_legacy(request: JSONRPCRequest):
                             },
                             "domain": {
                                 "type": "string",
-                                "description": "Domain name (used to find record)"
+                                "description": "Domain name (required, also with record_id)"
                             },
                             "record_type": {
                                 "type": "string",
