@@ -120,6 +120,7 @@ from main.tools.check_service_health import (
 )
 
 # Import Cloudflare tools
+from main.tools.cloudflare.base import CloudflareAPIError
 from main.tools.cloudflare.dns import (
     create_dns_record,
     update_dns_record,
@@ -2304,6 +2305,18 @@ async def _dispatch_legacy(request: JSONRPCRequest):
                 "jsonrpc": "2.0",
                 "id": request.id if hasattr(request, 'id') else None,
                 "error": {"code": -32602, "message": str(e)}
+            }
+        )
+    except CloudflareAPIError as e:
+        # Fixed strings from this project or Cloudflare's own errors[].message,
+        # safe to show and needed by the caller to correct the request.
+        logger.error("Cloudflare API error in mcp_endpoint: %s", e, exc_info=True)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "jsonrpc": "2.0",
+                "id": request.id if hasattr(request, 'id') else None,
+                "error": {"code": -32603, "message": str(e)}
             }
         )
     except Exception as e:
