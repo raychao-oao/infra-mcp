@@ -4,6 +4,7 @@ import asyncio
 import pytest
 
 from main.tools.cloudflare import access, dns
+from main.tools.cloudflare.base import CloudflareClient
 
 
 class FakeClient:
@@ -106,3 +107,16 @@ def test_delete_dns_record_by_record_id_and_domain_is_accepted():
     )
 
     assert validation == {"valid": True}
+
+
+@pytest.mark.parametrize("domain", ["app.example.com/output", "example.com/a.b/c"])
+def test_zone_lookup_ignores_the_path_part_of_a_domain(monkeypatch, domain):
+    client = CloudflareClient(api_token="t", account_id="a")
+
+    async def fake_get(endpoint, params=None):
+        found = params["name"] == "example.com"
+        return {"result": [{"id": "z1"}] if found else []}
+
+    monkeypatch.setattr(client, "get", fake_get)
+
+    assert asyncio.run(client.get_zone_id(domain)) == "z1"
